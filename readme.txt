@@ -4,7 +4,7 @@ Tags: affiliate links, link management, link cloaking, redirect, link tracking
 Requires at least: 6.2
 Tested up to: 7.1
 Requires PHP: 8.0
-Stable tag: 1.6.0
+Stable tag: 1.7.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -74,6 +74,10 @@ Link health monitoring is optional and turned off by default. When you enable it
 5. Guided setup wizard with automatic migration detection.
 
 == Changelog ==
+
+= 1.7.0 =
+* New: burst detection catches proxy networks that use a new IP address for every click, and crawlers that open the same link from page after page. Within five minutes, one browser signature seen as several visitors from three or more countries or from several pages is flagged as a bot, and so are the visitors sharing a browser signature when one link is clicked from five or more countries at once. The thresholds rise with your site's normal click rate, and the katina_burst_thresholds filter can change them.
+* New: `wp katina-link-manager rescan-bots` applies the same check to clicks already recorded. Use `--since=YYYY-MM-DD` to set how far back and `--dry-run` to see the count first.
 
 = 1.6.0 =
 * New: every tracked click gets a random click ID and records the page it came from. Set a Click ID Parameter on a link, or put [click] in its destination, to pass the ID to affiliate networks that accept one.

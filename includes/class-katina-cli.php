@@ -13,6 +13,43 @@ class KATINA_CLI {
         WP_CLI::add_command( 'katina-link-manager migrate', array( __CLASS__, 'migrate' ) );
         WP_CLI::add_command( 'katina-link-manager trash', array( __CLASS__, 'trash' ) );
         WP_CLI::add_command( 'katina-link-manager untrash', array( __CLASS__, 'untrash' ) );
+        WP_CLI::add_command( 'katina-link-manager rescan-bots', array( __CLASS__, 'rescan_bots' ) );
+    }
+
+    /**
+     * Flag bot bursts in clicks already recorded.
+     *
+     * Applies the burst rules new clicks get (proxy pools that rotate IPs,
+     * crawlers that open the same link from many pages) to stored clicks.
+     *
+     * ## OPTIONS
+     *
+     * [--since=<date>]
+     * : First UTC day to check, as YYYY-MM-DD. Defaults to 30 days ago.
+     *
+     * [--dry-run]
+     * : Count the clicks that would be flagged without changing anything.
+     *
+     * ## EXAMPLES
+     *
+     *     wp katina-link-manager rescan-bots --dry-run
+     *     wp katina-link-manager rescan-bots --since=2026-09-01
+     */
+    public static function rescan_bots( $args, $assoc_args ) {
+        $since = isset( $assoc_args['since'] ) ? (string) $assoc_args['since'] : gmdate( 'Y-m-d', time() - 30 * DAY_IN_SECONDS );
+        $date = DateTime::createFromFormat( '!Y-m-d', $since, new DateTimeZone( 'UTC' ) );
+        if ( ! $date || $date->format( 'Y-m-d' ) !== $since ) {
+            WP_CLI::error( '--since must be a date like 2026-09-01.' );
+        }
+
+        $dry_run = ! empty( $assoc_args['dry-run'] );
+        $count   = KATINA_Clicks_DB::rescan_bursts( $since, KATINA_Clicks::burst_thresholds(), KATINA_Clicks::BURST_WINDOW, $dry_run );
+
+        if ( $dry_run ) {
+            WP_CLI::success( sprintf( '%d clicks since %s would be flagged as bots.', $count, $since ) );
+        } else {
+            WP_CLI::success( sprintf( 'Flagged %d clicks since %s as bots.', $count, $since ) );
+        }
     }
 
     /**

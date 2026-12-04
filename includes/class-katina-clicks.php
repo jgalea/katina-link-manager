@@ -7,6 +7,7 @@ class KATINA_Clicks {
 
     const SWEEP_LINKS  = 3;
     const SWEEP_WINDOW = 300;
+    const BURST_WINDOW = 300;
 
     public static function record( KATINA_Link $link, $click_id = '', $page = '' ) {
         $user_agent = isset( $_SERVER['HTTP_USER_AGENT'] ) ? sanitize_text_field( wp_unslash( $_SERVER['HTTP_USER_AGENT'] ) ) : '';
@@ -51,6 +52,44 @@ class KATINA_Clicks {
         if ( '' !== $visitor_hash ) {
             KATINA_Clicks_DB::flag_sweep( $visitor_hash, gmdate( 'Y-m-d H:i:s', time() - self::SWEEP_WINDOW ), self::SWEEP_LINKS );
         }
+
+        KATINA_Clicks_DB::flag_bursts( $link->get_id(), $ua_hash, gmdate( 'Y-m-d H:i:s', time() - self::BURST_WINDOW ), self::burst_thresholds() );
+    }
+
+    /**
+     * Burst rules, per BURST_WINDOW: a user agent seen as agent_visitors or more
+     * visitors from agent_countries or more countries (or from as many pages as
+     * visitors), or one link clicked from link_countries or more countries.
+     * The visitor and country counts rise with the site's normal click rate, so
+     * a busy site needs a bigger burst. The katina_burst_thresholds filter can
+     * change them; 0 turns a rule (or the country part of the agent rule) off.
+     */
+    public static function burst_thresholds() {
+        $floor    = max( 5, (int) ceil( self::clicks_per_window() ) );
+        $defaults = array(
+            'agent_visitors'  => $floor,
+            'agent_countries' => 3,
+            'link_countries'  => $floor,
+        );
+
+        return array_map( 'intval', wp_parse_args( (array) apply_filters( 'katina_burst_thresholds', $defaults ), $defaults ) );
+    }
+
+    // Average clicks per BURST_WINDOW over the last 7 days, cached for an hour.
+    private static function clicks_per_window() {
+        $rate = get_transient( 'katina_clicks_per_window' );
+        if ( false === $rate ) {
+            global $wpdb;
+            $table = KATINA_Clicks_DB::get_table_name();
+            $week  = (int) $wpdb->get_var( $wpdb->prepare(
+                "SELECT COUNT(*) FROM {$table} WHERE clicked_at >= %s",
+                gmdate( 'Y-m-d H:i:s', time() - WEEK_IN_SECONDS )
+            ) );
+            $rate = $week * self::BURST_WINDOW / WEEK_IN_SECONDS;
+            set_transient( 'katina_clicks_per_window', $rate, HOUR_IN_SECONDS );
+        }
+
+        return (float) $rate;
     }
 
     // One-way hash of IP + UA under a salt that changes daily, so it can group one visitor's clicks within a day and nothing longer. The IP is hashed here and never stored, whatever the IP collection setting says.
