@@ -32,7 +32,8 @@ class KATINA_Clicks_DB {
             KEY idx_link_date (link_id, clicked_at),
             KEY idx_visitor (visitor_hash, clicked_at),
             KEY idx_click_id (click_id),
-            KEY idx_bot_date (is_bot, clicked_at)
+            KEY idx_bot_date (is_bot, clicked_at),
+            KEY idx_agent (user_agent_hash, clicked_at)
         ) {$charset};";
 
         require_once ABSPATH . 'wp-admin/includes/upgrade.php';
@@ -80,6 +81,197 @@ class KATINA_Clicks_DB {
         ) );
 
         return true;
+    }
+
+    /**
+     * Flags proxy-pool bursts. A pool rotates IPs, so each click looks like a
+     * new visitor and flag_sweep() never fires. Within the window, a user agent
+     * seen as many visitors from several countries or pages gets every click in
+     * the window flagged; a link clicked from many countries at once gets the
+     * clicks flagged whose user agent several of those visitors share.
+     * Returns the number of rows flagged.
+     */
+    public static function flag_bursts( $link_id, $ua_hash, $since, array $t ) {
+        global $wpdb;
+        $table   = self::get_table_name();
+        $flagged = 0;
+
+        if ( '' !== $ua_hash && $t['agent_visitors'] > 0 ) {
+            $row = $wpdb->get_row( $wpdb->prepare(
+                "SELECT COUNT(DISTINCT visitor_hash) AS v, COUNT(DISTINCT NULLIF(country_code, '')) AS c, COUNT(DISTINCT NULLIF(source_page, '')) AS p
+                 FROM {$table} WHERE user_agent_hash = %s AND clicked_at >= %s",
+                $ua_hash,
+                $since
+            ) );
+            if ( $row && self::agent_burst( (int) $row->v, (int) $row->c, (int) $row->p, $t ) ) {
+                $flagged += (int) $wpdb->query( $wpdb->prepare(
+                    "UPDATE {$table} SET is_bot = 1 WHERE user_agent_hash = %s AND clicked_at >= %s AND is_bot = 0",
+                    $ua_hash,
+                    $since
+                ) );
+            }
+        }
+
+        if ( $t['link_countries'] > 0 ) {
+            $row = $wpdb->get_row( $wpdb->prepare(
+                "SELECT COUNT(DISTINCT visitor_hash) AS v, COUNT(DISTINCT NULLIF(country_code, '')) AS c
+                 FROM {$table} WHERE link_id = %d AND clicked_at >= %s",
+                (int) $link_id,
+                $since
+            ) );
+            if ( $row && self::link_burst( (int) $row->v, (int) $row->c, $t ) ) {
+                // Only clicks whose user agent shows up as two or more visitors: a pool reuses a few, real visitors rarely share one.
+                $agents = $wpdb->get_col( $wpdb->prepare(
+                    "SELECT user_agent_hash FROM {$table} WHERE link_id = %d AND clicked_at >= %s AND user_agent_hash != ''
+                     GROUP BY user_agent_hash HAVING COUNT(DISTINCT visitor_hash) >= 2",
+                    (int) $link_id,
+                    $since
+                ) );
+                foreach ( $agents as $agent ) {
+                    $flagged += (int) $wpdb->query( $wpdb->prepare(
+                        "UPDATE {$table} SET is_bot = 1 WHERE link_id = %d AND user_agent_hash = %s AND clicked_at >= %s AND is_bot = 0",
+                        (int) $link_id,
+                        $agent,
+                        $since
+                    ) );
+                }
+            }
+        }
+
+        return $flagged;
+    }
+
+    private static function agent_burst( $visitors, $countries, $pages, array $t ) {
+        return $t['agent_visitors'] > 0 && $visitors >= $t['agent_visitors']
+            && ( ( $t['agent_countries'] > 0 && $countries >= $t['agent_countries'] ) || $pages >= $t['agent_visitors'] );
+    }
+
+    private static function link_burst( $visitors, $countries, array $t ) {
+        return $t['link_countries'] > 0 && $countries >= $t['link_countries'] && $visitors >= $t['link_countries'];
+    }
+
+    /**
+     * Applies the burst rules to clicks already stored since $since, an hour at
+     * a time, replaying the sliding window the live check uses. Returns the
+     * number of human clicks flagged, or with $dry_run that would be.
+     */
+    public static function rescan_bursts( $since, array $t, $window, $dry_run = false ) {
+        global $wpdb;
+        $table = self::get_table_name();
+        $start = strtotime( $since . ' UTC' );
+        $seen  = array();
+        $total = 0;
+
+        for ( $hour = $start; $hour < time(); $hour += HOUR_IN_SECONDS ) {
+            $rows = $wpdb->get_results( $wpdb->prepare(
+                "SELECT id, clicked_at, link_id, user_agent_hash, visitor_hash, country_code, source_page
+                 FROM {$table} WHERE clicked_at >= %s AND clicked_at < %s ORDER BY clicked_at, id",
+                gmdate( 'Y-m-d H:i:s', max( $start, $hour - $window ) ),
+                gmdate( 'Y-m-d H:i:s', $hour + HOUR_IN_SECONDS )
+            ) );
+
+            $ids = array();
+            foreach ( self::burst_ids( (array) $rows, $t, $window ) as $id ) {
+                if ( ! isset( $seen[ $id ] ) ) {
+                    $seen[ $id ] = true;
+                    $ids[]       = (int) $id;
+                }
+            }
+
+            foreach ( array_chunk( $ids, 500 ) as $chunk ) {
+                $in = implode( ',', $chunk );
+                // phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared -- $in is a list of intval()ed IDs.
+                $total += $dry_run
+                    ? (int) $wpdb->get_var( "SELECT COUNT(*) FROM {$table} WHERE is_bot = 0 AND id IN ({$in})" )
+                    : (int) $wpdb->query( "UPDATE {$table} SET is_bot = 1 WHERE is_bot = 0 AND id IN ({$in})" );
+                // phpcs:enable
+            }
+        }
+
+        return $total;
+    }
+
+    /**
+     * IDs of rows that sit in a burst window. $rows must be ordered by time;
+     * each needs id, clicked_at, link_id, user_agent_hash, visitor_hash,
+     * country_code and source_page.
+     */
+    public static function burst_ids( array $rows, array $t, $window ) {
+        $by_agent = array();
+        $by_link  = array();
+        foreach ( $rows as $row ) {
+            $row->ts = strtotime( $row->clicked_at . ' UTC' );
+            if ( '' !== (string) $row->user_agent_hash ) {
+                $by_agent[ $row->user_agent_hash ][] = $row;
+            }
+            $by_link[ $row->link_id ][] = $row;
+        }
+
+        $ids = array();
+        if ( $t['agent_visitors'] > 0 ) {
+            foreach ( $by_agent as $group ) {
+                self::scan_group( $group, $window, $ids, false, function ( $v, $c, $p ) use ( $t ) {
+                    return self::agent_burst( $v, $c, $p, $t );
+                } );
+            }
+        }
+        if ( $t['link_countries'] > 0 ) {
+            foreach ( $by_link as $group ) {
+                self::scan_group( $group, $window, $ids, true, function ( $v, $c, $p ) use ( $t ) {
+                    return self::link_burst( $v, $c, $t );
+                } );
+            }
+        }
+
+        return array_keys( $ids );
+    }
+
+    private static function scan_group( array $group, $window, array &$ids, $shared_only, $test ) {
+        $visitors  = array();
+        $countries = array();
+        $pages     = array();
+        $first     = 0;
+
+        foreach ( $group as $i => $row ) {
+            self::tally( $visitors, $row->visitor_hash, 1 );
+            self::tally( $countries, $row->country_code, 1 );
+            self::tally( $pages, $row->source_page, 1 );
+
+            while ( $group[ $first ]->ts < $row->ts - $window ) {
+                self::tally( $visitors, $group[ $first ]->visitor_hash, -1 );
+                self::tally( $countries, $group[ $first ]->country_code, -1 );
+                self::tally( $pages, $group[ $first ]->source_page, -1 );
+                $first++;
+            }
+
+            $v = count( $visitors );
+            $c = count( $countries ) - ( isset( $countries[''] ) ? 1 : 0 );
+            $p = count( $pages ) - ( isset( $pages[''] ) ? 1 : 0 );
+            if ( ! $test( $v, $c, $p ) ) {
+                continue;
+            }
+
+            $agent_visitors = array();
+            if ( $shared_only ) {
+                for ( $j = $first; $j <= $i; $j++ ) {
+                    $agent_visitors[ $group[ $j ]->user_agent_hash ][ $group[ $j ]->visitor_hash ] = true;
+                }
+            }
+            for ( $j = $first; $j <= $i; $j++ ) {
+                $agent = $group[ $j ]->user_agent_hash;
+                if ( ! $shared_only || ( '' !== (string) $agent && count( $agent_visitors[ $agent ] ) >= 2 ) ) {
+                    $ids[ $group[ $j ]->id ] = true;
+                }
+            }
+        }
+    }
+
+    private static function tally( array &$counts, $key, $delta ) {
+        $key            = (string) $key;
+        $counts[ $key ] = ( isset( $counts[ $key ] ) ? $counts[ $key ] : 0 ) + $delta;
+        if ( $counts[ $key ] <= 0 ) {
+            unset( $counts[ $key ] );
+        }
     }
 
     public static function bulk_insert( array $rows ) {

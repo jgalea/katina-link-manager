@@ -5,7 +5,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 class KATINA_Upgrader {
 
-    const DB_VERSION = '1.7';
+    const DB_VERSION = '1.8';
 
     public static function init() {
         add_action( 'init', array( __CLASS__, 'maybe_upgrade' ), -2 );
@@ -108,6 +108,10 @@ class KATINA_Upgrader {
         if ( version_compare( $current, '1.7', '<' ) ) {
             // The Link Fixer now defaults to off; sites that never saved the setting were running it.
             add_option( 'katina_enable_link_fixer', 'yes' );
+        }
+
+        if ( version_compare( $current, '1.8', '<' ) ) {
+            KATINA_Clicks_DB::create_table();
         }
 
         update_option( 'katina_db_version', self::DB_VERSION );
