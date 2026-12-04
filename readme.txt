@@ -78,6 +78,7 @@ Link health monitoring is optional and turned off by default. When you enable it
 = 1.7.0 =
 * New: burst detection catches proxy networks that use a new IP address for every click, and crawlers that open the same link from page after page. Within five minutes, one browser signature seen as several visitors from three or more countries or from several pages is flagged as a bot, and so are the visitors sharing a browser signature when one link is clicked from five or more countries at once. The thresholds rise with your site's normal click rate, and the katina_burst_thresholds filter can change them.
 * New: `wp katina-link-manager rescan-bots` applies the same check to clicks already recorded. Use `--since=YYYY-MM-DD` to set how far back and `--dry-run` to see the count first.
+* Improved: the visitor's IP address and country are read from forwarding headers (Cloudflare, X-Forwarded-For, X-Real-IP) only when the request came through Cloudflare or a proxy on your own network. Behind another CDN or firewall (CloudFront, Sucuri, Fastly, Bunny), add its address ranges with the katina_trusted_proxies filter.
 
 = 1.6.0 =
 * New: every tracked click gets a random click ID and records the page it came from. Set a Click ID Parameter on a link, or put [click] in its destination, to pass the ID to affiliate networks that accept one.

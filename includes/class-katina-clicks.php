@@ -104,7 +104,13 @@ class KATINA_Clicks {
 
     public static function detect_country() {
         // A CDN-supplied country code carries no IP, so it's read even when IP collection is off.
-        foreach ( array( 'HTTP_CF_IPCOUNTRY', 'HTTP_GEOIP_COUNTRY_CODE', 'HTTP_CLOUDFRONT_VIEWER_COUNTRY' ) as $header ) {
+        // Each header counts only when the proxy that sets it passed the request on.
+        $sources = array( 'HTTP_CF_IPCOUNTRY' => self::via_cloudflare() );
+        if ( ! $sources['HTTP_CF_IPCOUNTRY'] && self::is_trusted_proxy( self::remote_addr() ) ) {
+            $sources['HTTP_GEOIP_COUNTRY_CODE']        = true;
+            $sources['HTTP_CLOUDFRONT_VIEWER_COUNTRY'] = true;
+        }
+        foreach ( array_keys( array_filter( $sources ) ) as $header ) {
             if ( empty( $_SERVER[ $header ] ) ) {
                 continue;
             }
@@ -133,31 +139,143 @@ class KATINA_Clicks {
         return '';
     }
 
+    // REMOTE_ADDR, or the address a proxy in front of the site reports. Forwarding
+    // headers are read only when REMOTE_ADDR is a trusted proxy, so a visitor can't set them.
     private static function get_client_ip() {
-        $headers = array(
-            'HTTP_CF_CONNECTING_IP',
-            'HTTP_X_FORWARDED_FOR',
-            'HTTP_X_REAL_IP',
-            'REMOTE_ADDR',
-        );
+        $remote = self::remote_addr();
+        $ip     = $remote;
 
-        foreach ( $headers as $header ) {
-            if ( ! empty( $_SERVER[ $header ] ) ) {
-                $ip = sanitize_text_field( wp_unslash( $_SERVER[ $header ] ) );
-                if ( strpos( $ip, ',' ) !== false ) {
-                    $ip = trim( explode( ',', $ip )[0] );
+        if ( '' !== $remote && self::is_cloudflare( $remote ) ) {
+            $ip = self::header_ip( 'HTTP_CF_CONNECTING_IP' );
+            $ip = '' !== $ip ? $ip : $remote;
+        } elseif ( '' !== $remote && self::is_trusted_proxy( $remote ) ) {
+            $hop = '';
+            // The proxy appends the address it saw, so read from the right and skip other proxies.
+            foreach ( array_reverse( self::forwarded_hops() ) as $entry ) {
+                if ( ! self::is_trusted_proxy( $entry ) ) {
+                    $hop = $entry;
+                    break;
                 }
-                if ( filter_var( $ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE ) ) {
-                    return $ip;
-                }
+            }
+            $real = self::header_ip( 'HTTP_X_REAL_IP' );
+            if ( '' !== $real && self::is_trusted_proxy( $real ) ) {
+                $real = '';
+            }
+            // A proxy that sets one header passes the other through from the visitor, so when they disagree neither is reliable.
+            if ( '' !== $hop && '' !== $real && $hop !== $real ) {
+                $hop = '';
+            } elseif ( '' === $hop ) {
+                $hop = $real;
+            }
+            if ( '' !== $hop ) {
+                $ip = $hop;
             }
         }
 
-        if ( isset( $_SERVER['REMOTE_ADDR'] ) ) {
-            $ip = filter_var( sanitize_text_field( wp_unslash( $_SERVER['REMOTE_ADDR'] ) ), FILTER_VALIDATE_IP );
-            return $ip ? $ip : '';
+        return (string) apply_filters( 'katina_client_ip', $ip );
+    }
+
+    // True when Cloudflare passed the request on: REMOTE_ADDR is a Cloudflare edge, the
+    // host restored the visitor's address from Cloudflare's header, or a local proxy
+    // received the request from Cloudflare.
+    private static function via_cloudflare() {
+        $remote = self::remote_addr();
+        if ( '' === $remote ) {
+            return false;
+        }
+        if ( self::is_cloudflare( $remote ) || ( ! self::is_trusted_proxy( $remote ) && self::header_ip( 'HTTP_CF_CONNECTING_IP' ) === $remote ) ) {
+            return true;
+        }
+        $hops = self::forwarded_hops();
+
+        return self::is_trusted_proxy( $remote ) && $hops && self::is_cloudflare( end( $hops ) );
+    }
+
+    private static function remote_addr() {
+        return isset( $_SERVER['REMOTE_ADDR'] ) ? self::normalize_ip( sanitize_text_field( wp_unslash( $_SERVER['REMOTE_ADDR'] ) ) ) : '';
+    }
+
+    private static function forwarded_hops() {
+        if ( empty( $_SERVER['HTTP_X_FORWARDED_FOR'] ) ) {
+            return array();
+        }
+        $hops = array_map( array( __CLASS__, 'normalize_ip' ), explode( ',', sanitize_text_field( wp_unslash( $_SERVER['HTTP_X_FORWARDED_FOR'] ) ) ) );
+
+        return array_values( array_filter( $hops ) );
+    }
+
+    private static function header_ip( $header ) {
+        return empty( $_SERVER[ $header ] ) ? '' : self::normalize_ip( sanitize_text_field( wp_unslash( $_SERVER[ $header ] ) ) );
+    }
+
+    // A valid IP in canonical form, with IPv4-mapped IPv6 (::ffff:1.2.3.4) as plain IPv4, or ''.
+    private static function normalize_ip( $ip ) {
+        $bin = @inet_pton( trim( (string) $ip ) );
+        if ( false === $bin ) {
+            return '';
+        }
+        if ( 16 === strlen( $bin ) && 0 === strncmp( $bin, str_repeat( "\0", 10 ) . "\xff\xff", 12 ) ) {
+            $bin = substr( $bin, 12 );
         }
 
-        return '';
+        return (string) inet_ntop( $bin );
+    }
+
+    // Private and reserved addresses (a proxy on the same host or network), Cloudflare's
+    // edges, and any range added through the katina_trusted_proxies filter.
+    private static function is_trusted_proxy( $ip ) {
+        if ( '' === $ip ) {
+            return false;
+        }
+        if ( ! filter_var( $ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE ) || self::is_cloudflare( $ip ) ) {
+            return true;
+        }
+
+        return self::in_ranges( $ip, (array) apply_filters( 'katina_trusted_proxies', array() ) );
+    }
+
+    // Cloudflare's published edge ranges (cloudflare.com/ips).
+    private static function is_cloudflare( $ip ) {
+        return self::in_ranges( $ip, array(
+            '173.245.48.0/20', '103.21.244.0/22', '103.22.200.0/22', '103.31.4.0/22', '141.101.64.0/18',
+            '108.162.192.0/18', '190.93.240.0/20', '188.114.96.0/20', '197.234.240.0/22', '198.41.128.0/17',
+            '162.158.0.0/15', '104.16.0.0/13', '104.24.0.0/14', '172.64.0.0/13', '131.0.72.0/22',
+            '2400:cb00::/32', '2606:4700::/32', '2803:f800::/32', '2405:b500::/32', '2405:8100::/32',
+            '2a06:98c0::/29', '2c0f:f248::/32',
+        ) );
+    }
+
+    private static function in_ranges( $ip, array $ranges ) {
+        $addr = @inet_pton( $ip );
+        if ( false === $addr ) {
+            return false;
+        }
+
+        foreach ( $ranges as $range ) {
+            $range = (string) $range;
+            list( $net, $bits ) = false !== strpos( $range, '/' ) ? explode( '/', $range, 2 ) : array( $range, '' );
+            $net = @inet_pton( $net );
+            if ( false === $net || strlen( $net ) !== strlen( $addr ) ) {
+                continue;
+            }
+            $bits = '' === $bits ? 8 * strlen( $net ) : (int) $bits;
+            if ( $bits < 0 || $bits > 8 * strlen( $net ) ) {
+                continue;
+            }
+            $bytes = intdiv( (int) $bits, 8 );
+            $rest  = (int) $bits % 8;
+            if ( 0 !== strncmp( $addr, $net, $bytes ) ) {
+                continue;
+            }
+            if ( 0 === $rest ) {
+                return true;
+            }
+            $mask = chr( ( 0xff << ( 8 - $rest ) ) & 0xff );
+            if ( ( $addr[ $bytes ] & $mask ) === ( $net[ $bytes ] & $mask ) ) {
+                return true;
+            }
+        }
+
+        return false;
     }
 }
