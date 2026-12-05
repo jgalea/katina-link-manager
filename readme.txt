@@ -4,7 +4,7 @@ Tags: affiliate links, link management, link cloaking, redirect, link tracking
 Requires at least: 6.2
 Tested up to: 7.1
 Requires PHP: 8.0
-Stable tag: 1.7.0
+Stable tag: 1.7.1
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -74,6 +74,10 @@ Link health monitoring is optional and turned off by default. When you enable it
 5. Guided setup wizard with automatic migration detection.
 
 == Changelog ==
+
+= 1.7.1 =
+* Changed: burst detection sets its thresholds from human clicks only, so a wave of bot clicks no longer makes the next burst harder to catch.
+* Changed: visitors on IPv6 are grouped by their /64 network, so a client that rotates addresses inside its own block counts as one visitor.
 
 = 1.7.0 =
 * Changed: query strings passed through a cloaked link no longer overwrite parameters already in the destination URL. An affiliate tag in the destination, such as an Amazon `tag`, now always wins, and parameters the destination doesn't have are still passed through. Links that relied on a visitor-supplied value replacing a destination parameter now keep the destination's value.

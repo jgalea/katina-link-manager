@@ -68,31 +68,35 @@ class KATINA_Clicks {
      * change them; 0 turns a rule (or the country part of the agent rule) off.
      */
     public static function burst_thresholds() {
-        $floor    = max( 5, (int) ceil( self::clicks_per_window() ) );
+        $rates    = self::clicks_per_window();
         $defaults = array(
-            'agent_visitors'  => $floor,
+            'agent_visitors'  => max( 5, (int) ceil( $rates['human'] ) ),
             'agent_countries' => 3,
-            'link_countries'  => $floor,
+            'link_countries'  => max( 5, (int) ceil( $rates['all'] ) ),
         );
 
         return array_map( 'intval', wp_parse_args( (array) apply_filters( 'katina_burst_thresholds', $defaults ), $defaults ) );
     }
 
-    // Average clicks per BURST_WINDOW over the last 7 days, cached for an hour.
+    // Average clicks per BURST_WINDOW over the last 7 days, cached for an hour. The user agent rule compares against human clicks only, since bots don't share human user agents and a bot wave shouldn't raise the bar for the next one. The link rule counts every click on the link, so its bar uses every click too.
     private static function clicks_per_window() {
-        $rate = get_transient( 'katina_clicks_per_window' );
-        if ( false === $rate ) {
+        $rates = get_transient( 'katina_click_rates' );
+        if ( ! is_array( $rates ) ) {
             global $wpdb;
             $table = KATINA_Clicks_DB::get_table_name();
-            $week  = (int) $wpdb->get_var( $wpdb->prepare(
-                "SELECT COUNT(*) FROM {$table} WHERE clicked_at >= %s",
+            $row   = $wpdb->get_row( $wpdb->prepare(
+                "SELECT COUNT(*) AS total, COALESCE(SUM(is_bot = 0), 0) AS human FROM {$table} WHERE clicked_at >= %s",
                 gmdate( 'Y-m-d H:i:s', time() - WEEK_IN_SECONDS )
             ) );
-            $rate = $week * self::BURST_WINDOW / WEEK_IN_SECONDS;
-            set_transient( 'katina_clicks_per_window', $rate, HOUR_IN_SECONDS );
+            $scale = self::BURST_WINDOW / WEEK_IN_SECONDS;
+            $rates = array(
+                'all'   => $row ? (int) $row->total * $scale : 0,
+                'human' => $row ? (int) $row->human * $scale : 0,
+            );
+            set_transient( 'katina_click_rates', $rates, HOUR_IN_SECONDS );
         }
 
-        return (float) $rate;
+        return array_map( 'floatval', $rates );
     }
 
     // One-way hash of IP + UA under a random salt that is replaced daily and discarded, so it can group one visitor's clicks within a day and nothing longer. The IP is hashed here and never stored, whatever the IP collection setting says.
@@ -100,6 +104,12 @@ class KATINA_Clicks {
         $ip = self::get_client_ip();
         if ( '' === $ip && '' === $user_agent ) {
             return '';
+        }
+
+        // A global IPv6 client usually gets a whole /64, so rotating within it counts as one visitor.
+        $packed = '' !== $ip ? inet_pton( $ip ) : false;
+        if ( false !== $packed && 16 === strlen( $packed ) && 0x20 === ( ord( $packed[0] ) & 0xE0 ) ) {
+            $ip = inet_ntop( substr( $packed, 0, 8 ) . str_repeat( "\0", 8 ) );
         }
 
         $key  = 'katina_salt_' . gmdate( 'Y-m-d' );
