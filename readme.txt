@@ -76,7 +76,7 @@ Link health monitoring is optional and turned off by default. When you enable it
 == Changelog ==
 
 = 1.7.1 =
-* Changed: burst detection sets its thresholds from human clicks only, so a wave of bot clicks no longer makes the next burst harder to catch.
+* Changed: burst detection sets its user agent threshold from human clicks only, so a wave of bot clicks no longer makes the next burst harder to catch.
 * Changed: visitors on IPv6 are grouped by their /64 network, so a client that rotates addresses inside its own block counts as one visitor.
 
 = 1.7.0 =
